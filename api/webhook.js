@@ -13,6 +13,7 @@ const traps = require('../lib/traps');
 const drunk = require('../lib/drunk');
 const vision = require('../lib/vision');
 const charm = require('../lib/charm');
+const paid = require('../lib/paid');
 const { generateReply, buildContents } = require('../lib/ai');
 const { randomFallback } = require('../lib/fallbacks');
 const { searchInternet } = require('../lib/search');
@@ -391,7 +392,9 @@ async function handleMessage(msg, update, bot, deadline) {
   }
 
   const meta = (isGroup || channel) ? await memory.getMeta(chatId) : {};
-  const decision = decide(msg, { isGroup, channel, bot, meta, c, rawText });
+  const silence = await paid.silenceState(chatId);
+  const debate = await paid.debateState(chatId);
+  let decision = decide(msg, { isGroup, channel, bot, meta, c, rawText });
   const histText = rawText
     || (msg.sticker ? '[стикер ' + (msg.sticker.emoji || '') + ']'
       : msg.photo ? '[фото]'
@@ -414,6 +417,20 @@ async function handleMessage(msg, update, bot, deadline) {
       });
     } catch (e) { console.error('admin.maybeAct:', e.message); }
   };
+
+  // Молчание: пока активно, игнорируем всех и всё.
+  if (silence.active) {
+    await logUser(histText);
+    return { status: 'silent', leftMin: silence.leftMin };
+  }
+  // Дебаты: отвечаем только тому, кто заплатил.
+  if (debate.active && user && String(user.id) !== String(debate.userId)) {
+    await logUser(histText);
+    return { status: 'ignored', reason: 'debate-only' };
+  }
+  if (debate.active && user && String(user.id) === String(debate.userId)) {
+    decision = { mode: 'direct', reason: 'debate', prefix: '' };
+  }
 
   if (decision.mode === 'skip') {
     await logUser(histText);
@@ -442,6 +459,70 @@ async function handleMessage(msg, update, bot, deadline) {
 
   tg.sendChatAction(chatId, 'typing');
   const cmd = commandOf(rawText, bot);
+  let paidDoxMode = null;
+
+  // ── Магазин услуг за танджикоины ──
+  const paidInfo = cmd ? paid.commandInfo(cmd.name) : null;
+  if (paidInfo) {
+    if (paidInfo.key === 'give') {
+      const ch = await paid.charge(chatId, user, paidInfo.cost, paidInfo.label);
+      const text = ch.ok ? paid.giveReaction(user, paidInfo.cost) : ch.text;
+      await tg.sendMessage(chatId, text, isGroup ? { replyTo: msg.message_id } : {});
+      await logUser(rawText);
+      await memory.logBot(chatId, [{ r: 'm', t: text }]);
+      return { status: 'paid_give' };
+    }
+    if (paidInfo.key === 'silence') {
+      const ch = await paid.charge(chatId, user, paidInfo.cost, paidInfo.label);
+      if (!ch.ok) {
+        await tg.sendMessage(chatId, ch.text, isGroup ? { replyTo: msg.message_id } : {});
+        await logUser(rawText);
+        await memory.logBot(chatId, [{ r: 'm', t: ch.text }]);
+        return { status: 'paid_refuse' };
+      }
+      const text = await paid.buySilence(chatId, user);
+      await tg.sendMessage(chatId, text, isGroup ? { replyTo: msg.message_id } : {});
+      await logUser(rawText);
+      await memory.logBot(chatId, [{ r: 'm', t: text }]);
+      return { status: 'paid_silence' };
+    }
+    if (paidInfo.key === 'debate') {
+      if (!cmd.arg) {
+        const t = 'Заплатить ' + paidInfo.cost + ' и дать тему: /debate <тема>. Тогда полчаса я только твоя ☺️';
+        await tg.sendMessage(chatId, t, isGroup ? { replyTo: msg.message_id } : {});
+        await logUser(rawText);
+        return { status: 'debate_hint' };
+      }
+      const ch = await paid.charge(chatId, user, paidInfo.cost, paidInfo.label);
+      if (!ch.ok) {
+        await tg.sendMessage(chatId, ch.text, isGroup ? { replyTo: msg.message_id } : {});
+        await logUser(rawText);
+        await memory.logBot(chatId, [{ r: 'm', t: ch.text }]);
+        return { status: 'paid_refuse' };
+      }
+      const text = await paid.buyDebate(chatId, user, cmd.arg);
+      await tg.sendMessage(chatId, text, isGroup ? { replyTo: msg.message_id } : {});
+      await logUser(rawText);
+      await memory.logBot(chatId, [{ r: 'm', t: text }]);
+      return { status: 'paid_debate' };
+    }
+    if (paidInfo.key === 'superdox' || paidInfo.key === 'ultradox') {
+      if (!cmd.arg) {
+        const t = 'Кого жарить? Пиши /' + cmd.name + ' @ник. Стоит ' + paidInfo.cost + ' коинов 🤭';
+        await tg.sendMessage(chatId, t, isGroup ? { replyTo: msg.message_id } : {});
+        await logUser(rawText);
+        return { status: 'paid_dox_hint' };
+      }
+      const ch = await paid.charge(chatId, user, paidInfo.cost, paidInfo.label);
+      if (!ch.ok) {
+        await tg.sendMessage(chatId, ch.text, isGroup ? { replyTo: msg.message_id } : {});
+        await logUser(rawText);
+        await memory.logBot(chatId, [{ r: 'm', t: ch.text }]);
+        return { status: 'paid_refuse' };
+      }
+      paidDoxMode = paidInfo.key;
+    }
+  }
 
   if (cmd && RE_BAIJIU.test(cmd.name)) {
     const text = await drunk.command(chatId, user, isGroup);
@@ -474,7 +555,8 @@ async function handleMessage(msg, update, bot, deadline) {
       'настроение: x' + cal.moodFactor().toFixed(2),
       'свои слова ALWAYS_WORDS: ' + (ctx.describe().always.join(', ') || 'пусто'),
       'админка: ' + (admin ? 'подключена' : 'нет модуля') + ', кросс-чат: ' + (crosschat ? 'подключен' : 'нет модуля'),
-      'режим обольщения: включён, знакомым считается от ' + KNOWN_LOCAL + ' реплик тут или ' + KNOWN_GLOBAL + ' всего',
+      'магазин: ' + JSON.stringify(paid.info().costs),
+      'молчание: ' + (silence.active ? silence.leftMin + ' мин' : 'нет') + ', дебаты: ' + (debate.active ? debate.leftMin + ' мин' : 'нет'),
       'ну и цто ты хотеть услышать, я всё равно лучше тебя ☺️'
     ].join('\n');
     await tg.sendMessage(chatId, text, isGroup ? { replyTo: msg.message_id } : {});
@@ -505,7 +587,7 @@ async function handleMessage(msg, update, bot, deadline) {
     await logUser(rawText);
     return { status: 'crypto_menu' };
   }
-  if (cmd && RE_DOX.test(cmd.name) && !cmd.arg) {
+  if (cmd && RE_DOX.test(cmd.name) && !cmd.arg && !paidDoxMode) {
     const hint = isGroup
       ? 'Кого жарить, чудила? Пиши /dox @ник прямо тут. Я подниму ТОЛЬКО то, что он наговорил в ЭТОЙ группе, hēhē 🤭'
       : 'В личке доксировать некого, позор нужен при публике. Идти в группу и писать /dox @ник там 🫣';
@@ -583,9 +665,9 @@ async function handleMessage(msg, update, bot, deadline) {
   if (cmd && /^start$/.test(cmd.name)) {
     userText = 'Привет! (человек только что запустил бота - поздоровайся в образе, коротко и тепло, ты его ещё не знаешь)';
   } else if (cmd && /^(help|помощь|commands)$/.test(cmd.name)) {
-    blocks.push('[Тебя спросили, что ты умеешь. Ответь в образе, одной-двумя репликами, без списков: /kurs, /crypto, /code, /credit, /baijiu. Тон - одолжение, а не сервис.]');
-  } else if (cmd && !RE_KURS.test(cmd.name) && !RE_CRYPTO.test(cmd.name) && !RE_DOX.test(cmd.name) && !RE_BDAY.test(cmd.name) && !RE_CREDIT.test(cmd.name) && !RE_TRIGGER.test(cmd.name) && !RE_BAIJIU.test(cmd.name) && !/^(start|help|помощь|commands)$/.test(cmd.name)) {
-    blocks.push('[Тебе написали команду /' + cmd.name + ', которой у тебя нет. Отмахнись в образе и намекни, что есть /kurs, /crypto, /code, /credit, /baijiu.]');
+    blocks.push('[Тебя спросили, что ты умеешь. Ответь в образе, одной-двумя репликами, без списков: /kurs, /crypto, /code, /credit, /baijiu, /give, /superdox, /debate, /ultradox, /silence. Тон - одолжение, а не сервис.]');
+  } else if (cmd && !paidDoxMode && !RE_KURS.test(cmd.name) && !RE_CRYPTO.test(cmd.name) && !RE_DOX.test(cmd.name) && !RE_BDAY.test(cmd.name) && !RE_CREDIT.test(cmd.name) && !RE_TRIGGER.test(cmd.name) && !RE_BAIJIU.test(cmd.name) && !/^(start|help|помощь|commands)$/.test(cmd.name)) {
+    blocks.push('[Тебе написали команду /' + cmd.name + ', которой у тебя нет. Отмахнись в образе и намекни, что есть /kurs, /crypto, /code, /credit, /baijiu и магазин /give /superdox /debate /ultradox /silence.]');
   }
 
   if (c.marketEnabled && decision.mode !== 'distress' && deadline - Date.now() > 9000) {
@@ -623,10 +705,22 @@ async function handleMessage(msg, update, bot, deadline) {
     } catch (e) { console.error('search:', e.message); }
   }
 
-  if (c.doxEnabled && cmd && RE_DOX.test(cmd.name) && cmd.arg && decision.mode !== 'distress' && cal.gamesAllowed()) {
+  if (paidDoxMode) {
+    blocks.push(paidDoxMode === 'superdox'
+      ? await paid.buildSuperDox(msg, cmd.arg, roster, history)
+      : await paid.buildUltraDox(msg, cmd.arg, roster, history));
+    specialFormat = 'roast';
+  } else if (c.doxEnabled && cmd && RE_DOX.test(cmd.name) && cmd.arg && decision.mode !== 'distress' && cal.gamesAllowed()) {
     blocks.push(await buildDox(msg, cmd.arg, roster, history, mediaParts));
     specialFormat = 'roast';
   }
+
+  if (debate.active && user && String(user.id) === String(debate.userId)) {
+    blocks.push(paid.debateBlock(debate));
+    specialFormat = 'debate';
+  }
+  if (debate.expiredNow) blocks.push(paid.debateEndBlock());
+  if (silence.expiredNow) blocks.push(paid.silenceResumeBlock());
 
   if (decision.mode !== 'distress' && cal.gamesAllowed()) {
     const fighters = detectConflict(history);
@@ -645,7 +739,7 @@ async function handleMessage(msg, update, bot, deadline) {
   }
 
   const asksProfile = ctx.asksProfile(fullLower);
-  if (decision.mode !== 'distress' && !channel && !(cmd && RE_DOX.test(cmd.name)) && (asksProfile || (firstMeet && !incoming.media && !linkInfo.media.length))) {
+  if (decision.mode !== 'distress' && !channel && !paidDoxMode && !(cmd && RE_DOX.test(cmd.name)) && (asksProfile || (firstMeet && !incoming.media && !linkInfo.media.length))) {
     const notes = profileNotes(user);
     if (notes) {
       blocks.push('[ДОСЬЕ ПОЛЬЗОВАТЕЛЯ (ПЕРВАЯ ВСТРЕЧА): ' + notes + ']. Один раз язвительно пройдись по нику или аватарке, дальше не повторять.');
@@ -712,7 +806,8 @@ async function handleMessage(msg, update, bot, deadline) {
     status: 'success', mode: decision.mode, reason: decision.reason,
     credit: cr.applied || 0, calendar: calState.key || 'none',
     drunk: drinkState.drunk, charm: fam.known ? 'tease' : 'seduce',
-    format: specialFormat, seen: fam.local + '/' + fam.global
+    format: specialFormat, seen: fam.local + '/' + fam.global,
+    silence: silence.active, debate: debate.active
   };
 }
 
@@ -727,6 +822,7 @@ module.exports = async (req, res) => {
       credit: credit.enabled() ? 'on' : 'off',
       traps: traps.info(),
       baijiu: drunk.info(),
+      paid: paid.info(),
       charm: charm.info(),
       admin: admin ? (admin.info ? admin.info() : 'on') : 'нет модуля',
       crosschat: crosschat ? 'on' : 'нет модуля',
