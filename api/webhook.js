@@ -882,7 +882,9 @@ module.exports = async (req, res) => {
 
     const msg = update.message || update.channel_post;
     if (!msg || !msg.chat) return res.status(200).json({ status: 'unsupported update' });
-    if (msg.from && msg.from.is_bot) return res.status(200).json({ status: 'bot message ignored' });
+    const fromUn = String((msg.from && msg.from.username) || '').toLowerCase();
+if (fromUn && fromUn === String(bot || '').toLowerCase()) return res.status(200).json({ status: 'self ignored' });
+if (msg.from && msg.from.is_bot && !duel.isPartner(msg)) return res.status(200).json({ status: 'bot message ignored' });
 
     if (c.codesEnabled && msg.chat.type !== 'channel') {
       const deps = {
