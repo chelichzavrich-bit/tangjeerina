@@ -13,7 +13,7 @@ const traps = require('../lib/traps');
 const drunk = require('../lib/drunk');
 const vision = require('../lib/vision');
 const charm = require('../lib/charm');
-const duel = require('../lib/duel');
+const duel = require('../lib/duel'); // <<DUEL>>
 const paid = require('../lib/paid');
 const { generateReply, buildContents } = require('../lib/ai');
 const { randomFallback } = require('../lib/fallbacks');
@@ -42,7 +42,7 @@ const envFlag = (name, def) => {
 const PRIORITY = {
   always: envFlag('REACT_STRONG_ALWAYS', true),
   cooldownSec: Math.max(0, envNum('PRIORITY_COOLDOWN_SECONDS', 45)),
-  perHour: Math.max(1, Math.floor(envNum('PRIORITY_PER_HOUR', 12)))
+  perHour: Math.max(1, envNum('PRIORITY_PER_HOUR', 12))
 };
 
 const KNOWN_LOCAL = Math.max(1, Math.floor(envNum('CHARM_KNOWN_LOCAL', 5)));
@@ -102,7 +102,7 @@ function familiarity(user, history, globalMsgs) {
   return { known: local >= KNOWN_LOCAL || global >= KNOWN_GLOBAL, local, global };
 }
 
-function decide(msg, { isGroup, channel, bot, meta, c, rawText }) {
+function decide(msg, { isGroup, channel, bot, meta, c, rawText, partner }) { // <<DUEL>> partner
   const text = String(rawText || '').toLowerCase();
   const repliedText = String((msg.reply_to_message && (msg.reply_to_message.text || msg.reply_to_message.caption)) || '').toLowerCase();
   const full = text + ' ' + repliedText;
@@ -114,6 +114,7 @@ function decide(msg, { isGroup, channel, bot, meta, c, rawText }) {
   if (ctx.hasDistress(full)) {
     return addressed ? { mode: 'distress', reason: 'distress', prefix: '' } : { mode: 'skip', reason: 'distress-not-addressed' };
   }
+  if (partner) return { mode: 'duel', reason: 'partner', prefix: '' }; // <<DUEL>> Жак отвечает всегда, кроме беды
   if (!isGroup) return { mode: 'direct', reason: 'private', prefix: '' };
   if (channel) {
     return Math.random() < c.reactChannel ? { mode: 'direct', reason: 'channel', prefix: '' } : { mode: 'skip', reason: 'channel-chance' };
@@ -377,7 +378,8 @@ async function handleMessage(msg, update, bot, deadline) {
   const chatType = msg.chat.type === 'private' ? 'private' : (isGroup ? 'group' : msg.chat.type);
   const rawText = String(msg.text || msg.caption || '').trim();
   const user = msg.from || null;
-  const who = (isGroup || channel) ? '[' + authorLabel(msg) + ']: ' : '';
+  const partner = duel.isPartner(msg); // <<DUEL>>
+  const who = (isGroup || channel) ? '[' + (partner ? 'Жак' : authorLabel(msg)) + ']: ' : ''; // <<DUEL>>
   const distressHere = ctx.hasDistress(rawText);
 
   if (c.stickersEnabled && msg.sticker && msg.sticker.file_id) {
@@ -395,7 +397,7 @@ async function handleMessage(msg, update, bot, deadline) {
   const meta = (isGroup || channel) ? await memory.getMeta(chatId) : {};
   const silence = await paid.silenceState(chatId);
   const debate = await paid.debateState(chatId);
-  let decision = decide(msg, { isGroup, channel, bot, meta, c, rawText });
+  let decision = decide(msg, { isGroup, channel, bot, meta, c, rawText, partner }); // <<DUEL>>
   const histText = rawText
     || (msg.sticker ? '[стикер ' + (msg.sticker.emoji || '') + ']'
       : msg.photo ? '[фото]'
@@ -403,7 +405,7 @@ async function handleMessage(msg, update, bot, deadline) {
           : msg.video_note ? '[кружочек ' + msg.video_note.duration + ' сек]'
             : msg.document ? '[файл ' + (msg.document.file_name || '') + ']' : '[вложение]');
 
-  const logUser = async (t) => memory.logIncoming(chatId, [{ r: 'u', t: who + t }], { type: chatType, user, senderChat: msg.sender_chat });
+  const logUser = async (t) => memory.logIncoming(chatId, [{ r: 'u', t: who + t }], { type: chatType, user: partner ? null : user, senderChat: msg.sender_chat }); // <<DUEL>> не пишем Жака в roster
   const dropTrap = async () => {
     if (!isGroup || distressHere) return;
     try { await traps.maybeDrop(msg); } catch (_) {}
@@ -431,6 +433,12 @@ async function handleMessage(msg, update, bot, deadline) {
   }
   if (debate.active && user && String(user.id) === String(debate.userId)) {
     decision = { mode: 'direct', reason: 'debate', prefix: '' };
+  }
+
+  // <<DUEL>> лимит дуэли: если обмен исчерпан, молчим, но реплику Жака логируем.
+  if (decision.mode === 'duel') {
+    const d = await duel.canDuel(chatId);
+    if (!d.ok) { await logUser(histText); await dropTrap(); return { status: 'duel-limit', reason: d.reason, left: d.left }; }
   }
 
   if (decision.mode === 'skip') {
@@ -558,6 +566,7 @@ async function handleMessage(msg, update, bot, deadline) {
       'админка: ' + (admin ? 'подключена' : 'нет модуля') + ', кросс-чат: ' + (crosschat ? 'подключен' : 'нет модуля'),
       'магазин: ' + JSON.stringify(paid.info().costs),
       'молчание: ' + (silence.active ? silence.leftMin + ' мин' : 'нет') + ', дебаты: ' + (debate.active ? debate.leftMin + ' мин' : 'нет'),
+      'дуэль с Жаком: ' + (duel.info().enabled ? 'вкл, лимит ' + duel.info().limitMin + ' мин, подряд ' + duel.info().maxStreak + ', в сутки ' + duel.info().maxPerDay : 'выкл'),
       'ну и цто ты хотеть услышать, я всё равно лучше тебя ☺️'
     ].join('\n');
     await tg.sendMessage(chatId, text, isGroup ? { replyTo: msg.message_id } : {});
@@ -632,6 +641,7 @@ async function handleMessage(msg, update, bot, deadline) {
   let profiled = false;
 
   blocks.push(cal.loreContext());
+  if (partner && decision.mode !== 'distress') blocks.push(duel.duelBlock()); // <<DUEL>>
 
   if (decision.mode === 'distress') {
     blocks.push(DISTRESS_RULES);
@@ -740,7 +750,8 @@ async function handleMessage(msg, update, bot, deadline) {
   }
 
   const asksProfile = ctx.asksProfile(fullLower);
-  if (decision.mode !== 'distress' && !channel && !paidDoxMode && !(cmd && RE_DOX.test(cmd.name)) && (asksProfile || (firstMeet && !incoming.media && !linkInfo.media.length))) {
+  // <<DUEL>> с Жаком не делаем досье и не тянем его аву: он не «новый клиент».
+  if (decision.mode !== 'distress' && !channel && !paidDoxMode && !partner && !(cmd && RE_DOX.test(cmd.name)) && (asksProfile || (firstMeet && !incoming.media && !linkInfo.media.length))) {
     const notes = profileNotes(user);
     if (notes) {
       blocks.push('[ДОСЬЕ ПОЛЬЗОВАТЕЛЯ (ПЕРВАЯ ВСТРЕЧА): ' + notes + ']. Один раз язвительно пройдись по нику или аватарке, дальше не повторять.');
@@ -750,7 +761,8 @@ async function handleMessage(msg, update, bot, deadline) {
     if (av) { mediaParts.push(av); blocks.push('[Аватарка собеседника приложена - ты её видишь.]'); }
   }
 
-  if (decision.mode !== 'distress') {
+  // <<DUEL>> с Жаком charm НЕ включаем: дуэльный блок уже задал обращения и ритм, charm навязал бы «льстивую мошенницу / знакомого дерзить».
+  if (decision.mode !== 'distress' && !partner) {
     blocks.push(charm.block({ known: fam.known, solo, drunk: drinkState.drunk, format: specialFormat }));
   }
 
@@ -789,12 +801,15 @@ async function handleMessage(msg, update, bot, deadline) {
 
   const sent = await deliver(msg, cr.text, { isGroup: isGroup || channel, mode: decision.mode });
 
+  // <<DUEL>> засчитываем ход только когда это был реальный обмен с Жаком.
+  if (decision.mode === 'duel') await duel.recordDuel(chatId, true);
+
   if (sent && !/^\[(REACTION|STICKER):/i.test(sent)) {
     try { await memory.rememberReply(chatId, sent); } catch (_) {}
   }
 
   const histUser = [who + (spoken || histText), incoming.histNote, linkInfo.note].filter(Boolean).join(' ');
-  await memory.logIncoming(chatId, [{ r: 'u', t: histUser }], { type: chatType, user, senderChat: msg.sender_chat });
+  await memory.logIncoming(chatId, [{ r: 'u', t: histUser }], { type: chatType, user: partner ? null : user, senderChat: msg.sender_chat }); // <<DUEL>>
   await memory.logBot(chatId, [{ r: 'm', t: sent }], {
     extraMeta: decision.mode === 'priority' ? { lastPriorityAt: Date.now() } : null
   });
@@ -808,7 +823,8 @@ async function handleMessage(msg, update, bot, deadline) {
     credit: cr.applied || 0, calendar: calState.key || 'none',
     drunk: drinkState.drunk, charm: fam.known ? 'tease' : 'seduce',
     format: specialFormat, seen: fam.local + '/' + fam.global,
-    silence: silence.active, debate: debate.active
+    silence: silence.active, debate: debate.active,
+    duel: decision.mode === 'duel' // <<DUEL>>
   };
 }
 
@@ -825,6 +841,7 @@ module.exports = async (req, res) => {
       baijiu: drunk.info(),
       paid: paid.info(),
       charm: charm.info(),
+      duel: duel.info(), // <<DUEL>>
       admin: admin ? (admin.info ? admin.info() : 'on') : 'нет модуля',
       crosschat: crosschat ? 'on' : 'нет модуля',
       antirepeat: typeof memory.isRepeat === 'function' ? 'on' : 'нет функции в memory.js',
@@ -883,8 +900,8 @@ module.exports = async (req, res) => {
     const msg = update.message || update.channel_post;
     if (!msg || !msg.chat) return res.status(200).json({ status: 'unsupported update' });
     const fromUn = String((msg.from && msg.from.username) || '').toLowerCase();
-if (fromUn && fromUn === String(bot || '').toLowerCase()) return res.status(200).json({ status: 'self ignored' });
-if (msg.from && msg.from.is_bot && !duel.isPartner(msg)) return res.status(200).json({ status: 'bot message ignored' });
+    if (fromUn && fromUn === String(bot || '').toLowerCase()) return res.status(200).json({ status: 'self ignored' });
+    if (msg.from && msg.from.is_bot && !duel.isPartner(msg)) return res.status(200).json({ status: 'bot message ignored' });
 
     if (c.codesEnabled && msg.chat.type !== 'channel') {
       const deps = {
