@@ -13,6 +13,7 @@ const traps = require('../lib/traps');
 const drunk = require('../lib/drunk');
 const vision = require('../lib/vision');
 const charm = require('../lib/charm');
+const duel = require('../lib/duel');
 const paid = require('../lib/paid');
 const { generateReply, buildContents } = require('../lib/ai');
 const { randomFallback } = require('../lib/fallbacks');
