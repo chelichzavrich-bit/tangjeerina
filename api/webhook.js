@@ -19,6 +19,7 @@ const { generateReply, buildContents } = require('../lib/ai');
 const { randomFallback } = require('../lib/fallbacks');
 const { searchInternet } = require('../lib/search');
 const { DISTRESS_RULES } = require('../lib/prompts');
+const characterStickers = require('../lib/character_stickers');
 
 let admin = null;
 try { admin = require('../lib/admin'); } catch (_) { admin = null; }
@@ -344,6 +345,12 @@ async function deliver(msg, reply, opts) {
   const threadId = msg.message_thread_id;
   const replyTo = opts.isGroup && c.replyInGroup ? msg.message_id : undefined;
   let onlySignal = false;
+  let personalStickerTag = null;
+  const personalMarker = /\[TANG_STICKER:([a-z0-9_-]+)\]\s*$/i.exec(text);
+  if (personalMarker) {
+    personalStickerTag = personalMarker[1].toLowerCase();
+    text = text.slice(0, personalMarker.index).trim();
+  }
   const playful = cal.gamesAllowed();
 
   const react = /^\[REACTION:([^\]]+)\]/i.exec(text);
@@ -363,11 +370,41 @@ async function deliver(msg, reply, opts) {
       }
     }
   }
-  if (!text && onlySignal && opts.mode !== 'distress' && playful) return String(reply).trim();
-  if (!text) text = opts.mode === 'distress' ? DISTRESS_FALLBACK : randomFallback();
-  if (opts.mode !== 'distress') text = cal.limitReply(text);
-  await tg.sendMessage(chatId, text, { threadId, replyTo });
-  return text;
+
+  // Старый формат [STICKER:эмодзи] сохраняет прежнее поведение.
+  if (!text && onlySignal && !personalStickerTag && opts.mode !== 'distress' && playful) return String(reply).trim();
+
+  if (opts.mode === 'distress') personalStickerTag = null;
+  if (!text && !personalStickerTag) text = opts.mode === 'distress' ? DISTRESS_FALLBACK : randomFallback();
+
+  if (text) {
+    if (opts.mode !== 'distress') text = cal.limitReply(text);
+    await tg.sendMessage(chatId, text, { threadId, replyTo });
+  }
+
+  // Личный стикер идёт ПОСЛЕ текста, отдельным сообщением.
+  let personalStickerSent = false;
+  if (personalStickerTag && c.characterStickersEnabled) {
+    try {
+      const fileId = await characterStickers.getByTag(personalStickerTag);
+      if (fileId) {
+        await tg.sendSticker(chatId, fileId, { threadId, replyTo });
+        personalStickerSent = true;
+      } else {
+        console.warn('Unknown or unmapped Tang sticker tag:', personalStickerTag);
+      }
+    } catch (e) {
+      console.error('character sticker send:', e.message);
+    }
+  }
+
+  if (!text && !personalStickerSent) {
+    text = opts.mode === 'distress' ? DISTRESS_FALLBACK : randomFallback();
+    if (opts.mode !== 'distress') text = cal.limitReply(text);
+    await tg.sendMessage(chatId, text, { threadId, replyTo });
+  }
+
+  return text || '';
 }
 
 async function handleMessage(msg, update, bot, deadline) {
@@ -587,6 +624,31 @@ async function handleMessage(msg, update, bot, deadline) {
     await memory.logBot(chatId, [{ r: 'm', t: text }]);
     return { status: 'bday' };
   }
+  if (cmd && /^tangstickers$/.test(cmd.name)) {
+    const ownerId = String(process.env.TANG_STICKER_ADMIN_ID || '').trim();
+    if (msg.chat.type !== 'private' || !ownerId || !user || String(user.id) !== ownerId) {
+      await tg.sendMessage(chatId, 'Команда каталога личных стикеров доступна только владельцу бота в личном чате.');
+      await logUser(rawText);
+      return { status: 'tang_stickers_forbidden' };
+    }
+    if (!c.characterStickersEnabled) {
+      await tg.sendMessage(chatId, 'Личная библиотека стикеров отключена. Включи TANG_STICKERS=on в переменных окружения.');
+      await logUser(rawText);
+      return { status: 'tang_stickers_disabled' };
+    }
+    try {
+      const count = await characterStickers.sendCatalog(chatId);
+      await tg.sendMessage(chatId, 'Каталог отправлен: ' + count + ' стикеров. Скопируй file_unique_id каждого нужного изображения в TANG_STICKER_MAP.');
+      await logUser(rawText);
+      return { status: 'tang_stickers_catalog', count };
+    } catch (e) {
+      console.error('tangstickers catalog:', e.message);
+      await tg.sendMessage(chatId, 'Не получилось прочитать набор стикеров: ' + String(e.message).slice(0, 250));
+      await logUser(rawText);
+      return { status: 'tang_stickers_error' };
+    }
+  }
+
   if (cmd && RE_KURS.test(cmd.name) && !cmd.arg) {
     await tg.telegram('sendMessage', { chat_id: chatId, text: 'Ну цто, чудила, какой фантик ты хотеть пощупать? Выбирать пара, пока я добрая ☺️', reply_markup: { inline_keyboard: market.kursKeyboard() } });
     await logUser(rawText);
@@ -847,7 +909,8 @@ module.exports = async (req, res) => {
       antirepeat: typeof memory.isRepeat === 'function' ? 'on' : 'нет функции в memory.js',
       priority: PRIORITY,
       words: ctx.describe(),
-      features: { links: c.linksEnabled, search: c.searchEnabled, market: c.marketEnabled, dox: c.doxEnabled, codes: c.codesEnabled, reactions: c.reactionsEnabled, stickers: c.stickersEnabled }
+      features: { links: c.linksEnabled, search: c.searchEnabled, market: c.marketEnabled, dox: c.doxEnabled, codes: c.codesEnabled, reactions: c.reactionsEnabled, stickers: c.stickersEnabled, characterStickers: c.characterStickersEnabled },
+      characterStickerLibrary: characterStickers.info()
     });
   }
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
